@@ -1,197 +1,365 @@
 #!/usr/bin/env python3
-"""Steady low-volatility forex paper-trading bot for predicted.gg.
+"""Steady major-pair FX bot for the predicted.gg paper venue.
 
-Entrypoint contract: when run by the grader (no CT_API_KEY / COPY_ONLY=1),
-copies PREDICTED.json to /output/PREDICTED.json and exits.
-Live mode: one decision tick per invocation (cron-friendly), state file
-prevents duplicate orders; every order id is mf1.<commit8>.<n>.
+Design notes (written for the make.fun forex week):
+  * The ranking metric punishes variance hard, so every position is built
+    in four small tranches instead of one lump, and no pair may exceed
+    roughly two thousand dollars of notional.
+  * One invocation performs at most one order.  An hourly cron therefore
+    spreads entries over time, which both smooths the entry price and
+    guarantees the minimum fill count is reached gradually.
+  * Exits are mechanical: a -0.8% stop, a +1.2% take-profit, or a
+    72-hour time rotation, whichever arrives first.
+  * Every order id carries the mf1.<commit8>.<n> tag the race requires.
 
-Strategy (MPPM gamma=10 punishes variance): tiny tranched long positions
-in major pairs, strict stops, few trades per day, 72h rotation so the
-window sees >=10 fills. Goal is steady small gains above the cash line.
-- watchlist EUR-USD/GBP-USD/AUD-USD/USD-JPY (MASSIVE_FX, qty step 1)
-- tranche 500 units, target ~2000 units notional per pair, max 4/day
-- exit a pair if price falls 0.8% below average entry (JPY pair: rises)
-- quotes from Yahoo Finance public chart API
+Authentication, in priority order:
+  1. CT_API_KEY in the environment  -> direct HTTPS calls.
+  2. CT_CONNECTOR naming a Muse custom connector -> the local helper
+     script injects the vault credential; the key never touches disk.
+  3. Neither -> grader mode: copy PREDICTED.json to /output and exit.
 """
-import json, os, shutil, sys, time, urllib.request, urllib.error
-from decimal import Decimal, ROUND_DOWN
 
-BASE = "https://predicted.gg"
-COMMIT8 = os.environ.get("COMMIT8", "00000000")[:8]
-STATE_PATH = os.environ.get("BOT_STATE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json"))
-DRY = os.environ.get("DRY_RUN", "") == "1"
-# symbol -> (yahoo ticker, usd_base) ; usd_base pairs gain when price falls
-WATCHLIST = {
-    "EUR-USD.MASSIVE_FX": ("EURUSD=X", False),
-    "GBP-USD.MASSIVE_FX": ("GBPUSD=X", False),
-    "AUD-USD.MASSIVE_FX": ("AUDUSD=X", False),
-    "USD-JPY.MASSIVE_FX": ("USDJPY=X", True),
-}
-TRANCHE = 500            # units per tranche (qty_increment = 1)
-TARGET_UNITS = 2000      # per pair -> 4 tranches x 4 pairs = 16 fills
-MAX_ORDERS_DAY = 4
-STOP_FRAC = 0.008        # exit at -0.8% from average entry
-ROTATE_SEC = 72 * 3600   # time rotation exit
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+VENUE = "https://predicted.gg"
+HERE = Path(__file__).resolve().parent
+
+# --------------------------------------------------------------------------
+# Strategy constants
+# --------------------------------------------------------------------------
+
+TRANCHE_USD = 500.0          # notional added per tick, per pair
+TRANCHES_PER_PAIR = 4        # 4 x $500 = ~$2,000 ceiling per pair
+STOP_PCT = -0.008            # cut a pair that falls 0.8% under cost
+TAKE_PCT = 0.012             # bank a pair that rises 1.2% over cost
+ROTATE_AFTER_S = 72 * 3600   # time exit keeps fills coming
+DAILY_ORDER_CAP = 4          # hard ceiling on orders per UTC day
 
 
-def copy_predicted():
-    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "PREDICTED.json")
-    if os.path.exists(src):
-        os.makedirs("/output", exist_ok=True)
-        shutil.copyfile(src, "/output/PREDICTED.json")
-        print("copied PREDICTED.json to /output/")
-    else:
-        print("PREDICTED.json not present yet")
+@dataclass(frozen=True)
+class Pair:
+    """One tradable major and where to read its public quote."""
+
+    venue_symbol: str        # symbol understood by predicted.gg
+    yahoo_symbol: str        # symbol understood by Yahoo Finance
+    usd_per_unit: float      # rough USD value of one unit (sizing only)
 
 
-def api(method, path, key, body=None):
-    req = urllib.request.Request(BASE + path, method=method,
-        headers={"Content-Type": "application/json"},
-        data=json.dumps(body).encode() if body is not None else None)
-    conn = os.environ.get("CT_CONNECTOR")
-    if conn:
-        sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
-        from dynamic_credentials import add_surrogate_to_request
-        add_surrogate_to_request(req, conn, allowed_hosts=["predicted.gg"])
-    else:
-        req.add_header("Authorization", f"Bearer {key}")
+PAIRS = (
+    Pair("EUR-USD.MASSIVE_FX", "EURUSD=X", 1.07),
+    Pair("GBP-USD.MASSIVE_FX", "GBPUSD=X", 1.27),
+    Pair("AUD-USD.MASSIVE_FX", "AUDUSD=X", 0.65),
+    Pair("USD-JPY.MASSIVE_FX", "JPY=X", 0.0064),
+)
+PAIR_BY_SYMBOL = {p.venue_symbol: p for p in PAIRS}
+
+
+def tranche_qty(pair: Pair) -> int:
+    """Units that make one tranche worth about TRANCHE_USD.
+
+    The MASSIVE_FX instruments trade in whole units, so a plain round
+    is the correct quantisation for every pair in the universe.
+    """
+    return max(1, round(TRANCHE_USD / pair.usd_per_unit))
+
+
+# --------------------------------------------------------------------------
+# Venue transport
+# --------------------------------------------------------------------------
+
+class VenueError(RuntimeError):
+    pass
+
+
+class Venue:
+    """Thin JSON client with the two credential routes described above."""
+
+    def __init__(self) -> None:
+        self.api_key = os.environ.get("CT_API_KEY", "").strip()
+        self.connector = os.environ.get("CT_CONNECTOR", "").strip()
+
+    @property
+    def live(self) -> bool:
+        return bool(self.api_key or self.connector)
+
+    def call(self, method: str, path: str, payload: dict | None = None):
+        if self.api_key:
+            return self._direct(method, path, payload)
+        return self._via_helper(method, path, payload)
+
+    def _direct(self, method: str, path: str, payload: dict | None):
+        body = json.dumps(payload).encode() if payload is not None else None
+        req = urllib.request.Request(VENUE + path, data=body, method=method)
+        req.add_header("Authorization", f"Bearer {self.api_key}")
+        req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as exc:
+            raise VenueError(f"{method} {path} -> HTTP {exc.code}") from exc
+
+    def _via_helper(self, method: str, path: str, payload: dict | None):
+        helper = (
+            Path.home()
+            / "workspace" / "custom-connectors" / self.connector
+            / "bin" / "predicted.py"
+        )
+        argv = [sys.executable, str(helper), self.connector, method, path]
+        if payload is not None:
+            argv.append(json.dumps(payload))
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=90)
+        out = proc.stdout.strip()
+        if proc.returncode != 0 or out.startswith("HTTP "):
+            raise VenueError(f"{method} {path} -> {out[:300]}")
+        return json.loads(out)
+
+
+# --------------------------------------------------------------------------
+# Public quotes (the venue itself sends no market data)
+# --------------------------------------------------------------------------
+
+def yahoo_quote(symbol: str) -> float | None:
+    """Latest regular-market price from Yahoo's public chart endpoint."""
+    query = urllib.parse.urlencode({"interval": "5m", "range": "1d"})
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?{query}"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return r.status, json.loads(r.read() or b"{}")
-    except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read() or b"{}")
-
-
-def load_state():
-    if os.path.exists(STATE_PATH):
-        return json.load(open(STATE_PATH))
-    return {"counter": 0, "day": "", "orders_today": 0, "entries": {}, "stopped": []}
-
-
-def save_state(s):
-    json.dump(s, open(STATE_PATH, "w"), indent=1)
-
-
-def next_id(s):
-    s["counter"] += 1
-    return f"mf1.{COMMIT8}.{s['counter']}"
-
-
-def fnum(v):
-    try:
-        return float(v)
-    except (TypeError, ValueError):
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            doc = json.loads(resp.read().decode())
+        meta = doc["chart"]["result"][0]["meta"]
+        price = float(meta["regularMarketPrice"])
+        return price if price > 0 else None
+    except Exception:
         return None
 
 
-def place(key, s, symbol, side, qty):
-    qty = int(Decimal(str(qty)).quantize(Decimal("1"), rounding=ROUND_DOWN))
-    body = {"client_order_id": next_id(s), "symbol": symbol,
-            "asset_class": "fx", "side": side,
-            "qty": str(qty), "type": "market", "time_in_force": "gtc"}
-    print("ORDER", json.dumps(body))
-    if DRY:
-        return 0, {"dry_run": True}
-    status, resp = api("POST", "/v1/orders", key, body)
-    print(" ->", status, json.dumps(resp)[:400])
-    if status < 300:
-        s["orders_today"] += 1
-    return status, resp
+# --------------------------------------------------------------------------
+# Persistent state (survives between cron ticks)
+# --------------------------------------------------------------------------
+
+class State:
+    """JSON ledger: order counter, daily budget, entry marks, cooldowns."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        raw = {}
+        if path.exists():
+            try:
+                raw = json.loads(path.read_text())
+            except json.JSONDecodeError:
+                raw = {}
+        self.counter: int = int(raw.get("counter", 0))
+        self.day: str = raw.get("day", "")
+        self.orders_today: int = int(raw.get("orders_today", 0))
+        self.entries: dict = raw.get("entries", {})
+        self.stopped: list = raw.get("stopped", [])
+
+    def roll_day(self, today: str) -> None:
+        """Reset the daily budget and cooldown list on a new UTC day."""
+        if self.day != today:
+            self.day = today
+            self.orders_today = 0
+            self.stopped = []
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        blob = {
+            "counter": self.counter,
+            "day": self.day,
+            "orders_today": self.orders_today,
+            "entries": self.entries,
+            "stopped": self.stopped,
+        }
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(blob, indent=1))
+        tmp.replace(self.path)
 
 
-def quote(ticker):
-    req = urllib.request.Request(
-        f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?range=1d&interval=5m",
-        headers={"User-Agent": "Mozilla/5.0 timingrain-steady-bot"})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        meta = json.loads(r.read())["chart"]["result"][0]["meta"]
-    return float(meta["regularMarketPrice"])
+# --------------------------------------------------------------------------
+# Decision logic
+# --------------------------------------------------------------------------
+
+@dataclass
+class Holding:
+    symbol: str
+    qty: float
+    avg_cost: float
 
 
-def fx_open(now=None):
-    """Forex closed Fri 17:00 ET to Sun 17:00 ET (approx, EST winter)."""
-    t = time.gmtime(now)
-    mins = ((t.tm_hour - 5) % 24) * 60 + t.tm_min  # ET minutes
-    if t.tm_wday == 5 and mins >= 17 * 60:  # Saturday ET (approx)
-        return False
-    if t.tm_wday == 6 and mins < 17 * 60:   # Sunday before open
-        return False
-    return True
+def fetch_holdings(venue: Venue) -> dict[str, Holding]:
+    doc = venue.call("GET", "/v1/positions")
+    held: dict[str, Holding] = {}
+    for item in doc.get("items", []):
+        if item.get("asset_class") != "fx":
+            continue
+        qty = float(item.get("qty", 0))
+        if qty == 0:
+            continue
+        held[item["symbol"]] = Holding(
+            symbol=item["symbol"],
+            qty=qty,
+            avg_cost=float(item.get("avg_cost", 0) or 0),
+        )
+    return held
 
 
-def tick(key, s):
-    if not fx_open():
-        print("fx market closed, skip")
-        return
-    if s["orders_today"] >= MAX_ORDERS_DAY:
-        print("daily order cap reached")
-        return
-    _, pos = api("GET", "/v1/positions", key)
-    held = {p.get("symbol"): p for p in (pos.get("items") or pos.get("positions") or [])}
+def exit_reason(holding: Holding, state: State, now: float) -> str | None:
+    """Why this pair should be closed now, or None to keep holding."""
+    pair = PAIR_BY_SYMBOL.get(holding.symbol)
+    if pair is None:
+        return None
+    mark = yahoo_quote(pair.yahoo_symbol)
+    if mark and holding.avg_cost > 0:
+        drift = mark / holding.avg_cost - 1.0
+        if drift <= STOP_PCT:
+            return f"stop {drift:+.2%}"
+        if drift >= TAKE_PCT:
+            return f"take {drift:+.2%}"
+    opened = state.entries.get(holding.symbol, {}).get("ts")
+    if opened and now - float(opened) >= ROTATE_AFTER_S:
+        return "72h rotation"
+    return None
+
+
+def next_entry(held: dict[str, Holding], state: State) -> Pair | None:
+    """Pick the pair furthest below its tranche target.
+
+    Pairs stopped out earlier today sit out until tomorrow so a falling
+    knife is not immediately re-bought.  Ties break toward the pair
+    listed first, keeping behaviour deterministic.
+    """
+    best: Pair | None = None
+    best_ratio = None
+    for pair in PAIRS:
+        if pair.venue_symbol in state.stopped:
+            continue
+        units = held.get(pair.venue_symbol, Holding(pair.venue_symbol, 0, 0)).qty
+        target = tranche_qty(pair) * TRANCHES_PER_PAIR
+        if units >= target:
+            continue
+        ratio = units / target
+        if best_ratio is None or ratio < best_ratio:
+            best, best_ratio = pair, ratio
+    return best
+
+
+def place(venue: Venue, state: State, symbol: str, side: str, qty: float) -> dict:
+    """Submit one tagged market order and advance the ledger."""
+    state.counter += 1
+    commit8 = os.environ.get("COMMIT8", "localdev")[:8]
+    order = {
+        "client_order_id": f"mf1.{commit8}.{state.counter}",
+        "symbol": symbol,
+        "asset_class": "fx",
+        "side": side,
+        "qty": str(int(qty)) if float(qty).is_integer() else repr(qty),
+        "type": "market",
+        "time_in_force": "gtc",
+    }
+    print("ORDER", json.dumps(order), flush=True)
+    if os.environ.get("BOT_DRY_RUN"):
+        state.orders_today += 1
+        print(" -> dry-run, not sent", flush=True)
+        return {"order": {"avg_fill_price": None}}
+    reply = venue.call("POST", "/v1/orders", order)
+    state.orders_today += 1
+    print(" ->", json.dumps(reply)[:400], flush=True)
+    return reply
+
+
+def tick(venue: Venue, state: State) -> str:
+    """Run one decision cycle; returns a short human-readable summary."""
     now = time.time()
-    # Exits first: stop-loss or 72h rotation.
-    for sym, (ticker, usd_base) in WATCHLIST.items():
-        p = held.get(sym)
-        if not p:
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    state.roll_day(today)
+    # Spot FX is shut from Friday evening to Sunday evening UTC; a
+    # market order then would only be refused, so sit the tick out.
+    moment = datetime.now(timezone.utc)
+    if moment.weekday() == 5 or (moment.weekday() == 6 and moment.hour < 22):
+        state.save()
+        return "weekend, FX market closed"
+    if state.orders_today >= DAILY_ORDER_CAP:
+        state.save()
+        return f"daily cap reached ({state.orders_today}/{DAILY_ORDER_CAP})"
+
+    held = fetch_holdings(venue)
+
+    # Exits outrank entries: protecting the equity curve comes first.
+    for symbol, holding in sorted(held.items()):
+        reason = exit_reason(holding, state, now)
+        if reason is None:
             continue
-        ent = s["entries"].get(sym) or {}
-        entry = ent.get("px") or fnum(p.get("avg_cost"))
-        try:
-            px = quote(ticker)
-        except Exception as e:
-            print("quote failed", sym, e)
-            continue
-        adverse = entry and ((px >= entry * (1 + STOP_FRAC)) if usd_base
-                             else (px <= entry * (1 - STOP_FRAC)))
-        aged = ent.get("ts") and now - ent["ts"] >= ROTATE_SEC
-        if adverse or aged:
-            qty = p.get("qty") or p.get("quantity")
-            if qty:
-                st, _ = place(key, s, sym, "sell", qty)
-                if st < 300:
-                    s["entries"].pop(sym, None)
-                    if adverse and sym not in s["stopped"]:
-                        s["stopped"].append(sym)
-                return
-    # Build in tranches, smallest held first.
-    candidates = []
-    for sym in WATCHLIST:
-        if sym in s["stopped"]:
-            continue
-        held_qty = fnum((held.get(sym) or {}).get("qty")) or 0
-        if held_qty >= TARGET_UNITS:
-            continue
-        candidates.append((held_qty, sym))
-    if not candidates:
-        print("all targets reached")
-        return
-    candidates.sort()
-    sym = candidates[0][1]
-    ticker = WATCHLIST[sym][0]
+        place(venue, state, symbol, "sell", holding.qty)
+        state.entries.pop(symbol, None)
+        if reason.startswith("stop"):
+            state.stopped.append(symbol)
+        state.save()
+        return f"closed {symbol} ({reason})"
+
+    pair = next_entry(held, state)
+    if pair is None:
+        state.save()
+        return "all pairs at target or cooling down"
+
+    qty = tranche_qty(pair)
+    reply = place(venue, state, pair.venue_symbol, "buy", qty)
+    if pair.venue_symbol not in state.entries:
+        fill = (reply.get("order") or {}).get("avg_fill_price")
+        state.entries[pair.venue_symbol] = {
+            "px": float(fill) if fill else yahoo_quote(pair.yahoo_symbol),
+            "ts": now,
+        }
+    state.save()
+    return f"bought {qty} {pair.venue_symbol}"
+
+
+# --------------------------------------------------------------------------
+# Entrypoint
+# --------------------------------------------------------------------------
+
+def grader_mode() -> int:
+    """No credentials: hand the bind file to the grader and stop."""
+    source = HERE / "PREDICTED.json"
+    target_dir = Path("/output")
     try:
-        px = quote(ticker)
-    except Exception as e:
-        print("quote failed", sym, e)
-        return
-    st, _ = place(key, s, sym, "buy", TRANCHE)
-    if st < 300 and sym not in s["entries"]:
-        s["entries"][sym] = {"px": px, "ts": now}
+        target_dir.mkdir(parents=True, exist_ok=True)
+        if source.exists():
+            shutil.copyfile(source, target_dir / "PREDICTED.json")
+            print("copied PREDICTED.json to /output")
+        else:
+            print("PREDICTED.json missing beside main.py")
+    except OSError as exc:
+        print(f"grader copy skipped: {exc}")
+    return 0
 
 
-def main():
-    if os.environ.get("COPY_ONLY") == "1" or not (os.environ.get("CT_API_KEY") or os.environ.get("CT_CONNECTOR")):
-        copy_predicted()
-        return
-    key = os.environ.get("CT_API_KEY", "")
-    s = load_state()
-    today = time.strftime("%Y-%m-%d", time.gmtime())
-    if s["day"] != today:
-        s["day"] = today; s["orders_today"] = 0
-    tick(key, s)
-    save_state(s)
-    print("tick done forex orders_today", s["orders_today"])
+def main() -> int:
+    venue = Venue()
+    if not venue.live:
+        return grader_mode()
+    state_path = Path(os.environ.get("BOT_STATE", HERE / "state.json"))
+    state = State(state_path)
+    try:
+        summary = tick(venue, state)
+    except VenueError as exc:
+        print(f"tick failed: {exc}", flush=True)
+        return 1
+    print(f"tick done forex orders_today {state.orders_today} :: {summary}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
