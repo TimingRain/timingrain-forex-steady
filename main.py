@@ -47,6 +47,7 @@ STOP_PCT = -0.008            # cut a pair that falls 0.8% under cost
 TAKE_PCT = 0.012             # bank a pair that rises 1.2% over cost
 ROTATE_AFTER_S = 72 * 3600   # time exit keeps fills coming
 DAILY_ORDER_CAP = 4          # hard ceiling on orders per UTC day
+MAX_PAIR_NOTIONAL = 2200.0   # never let one pair grow past ~$2.2k
 
 
 @dataclass(frozen=True)
@@ -249,6 +250,10 @@ def next_entry(held: dict[str, Holding], state: State) -> Pair | None:
         units = held.get(pair.venue_symbol, Holding(pair.venue_symbol, 0, 0)).qty
         target = tranche_qty(pair) * TRANCHES_PER_PAIR
         if units >= target:
+            continue
+        # Belt and braces: even if sizing constants change, one pair
+        # may not drift beyond the notional ceiling.
+        if (units + tranche_qty(pair)) * pair.usd_per_unit > MAX_PAIR_NOTIONAL:
             continue
         ratio = units / target
         if best_ratio is None or ratio < best_ratio:
