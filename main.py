@@ -22,6 +22,7 @@ Authentication, in priority order:
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -48,6 +49,8 @@ TAKE_PCT = 0.012             # bank a pair that rises 1.2% over cost
 ROTATE_AFTER_S = 72 * 3600   # time exit keeps fills coming
 DAILY_ORDER_CAP = 4          # hard ceiling on orders per UTC day
 MAX_PAIR_NOTIONAL = 2200.0   # never let one pair grow past ~$2.2k
+MAX_ORDER_FRAC = 0.20        # venue refuses >25% of equity; stay under 20%
+FAIL_COOLDOWN_S = 6 * 3600   # a refused symbol sits out instead of retrying
 
 
 @dataclass(frozen=True)
@@ -59,11 +62,17 @@ class Pair:
     usd_per_unit: float      # rough USD value of one unit (sizing only)
 
 
+# Venue quantities are denominated in the pair's BASE currency, so
+# usd_per_unit is the USD value of one base unit: ~1.07 for EUR-USD
+# (qty in EUR), but exactly 1.0 for USD-JPY (qty in USD, price quoted
+# in JPY per USD).  Using the JPY unit value (~0.0064) here once sized
+# a USD-JPY tranche at 78,125 units = $78k notional, which the venue
+# refused under its 25%-of-equity size cap.
 PAIRS = (
     Pair("EUR-USD.MASSIVE_FX", "EURUSD=X", 1.07),
     Pair("GBP-USD.MASSIVE_FX", "GBPUSD=X", 1.27),
     Pair("AUD-USD.MASSIVE_FX", "AUDUSD=X", 0.65),
-    Pair("USD-JPY.MASSIVE_FX", "JPY=X", 0.0064),
+    Pair("USD-JPY.MASSIVE_FX", "JPY=X", 1.0),
 )
 PAIR_BY_SYMBOL = {p.venue_symbol: p for p in PAIRS}
 
@@ -75,6 +84,20 @@ def tranche_qty(pair: Pair) -> int:
     is the correct quantisation for every pair in the universe.
     """
     return max(1, round(TRANCHE_USD / pair.usd_per_unit))
+
+
+def capped_qty(pair: Pair, equity: float | None) -> int:
+    """Tranche size, hard-capped at MAX_ORDER_FRAC of equity notional.
+
+    Belt and braces behind the sizing constants: whatever a pair's
+    unit value is believed to be, one order may never approach the
+    venue's 25%-of-equity refusal line.
+    """
+    qty = tranche_qty(pair)
+    if equity and equity > 0:
+        cap = math.floor(MAX_ORDER_FRAC * equity / pair.usd_per_unit)
+        qty = min(qty, cap)
+    return max(0, qty)
 
 
 # --------------------------------------------------------------------------
@@ -167,6 +190,7 @@ class State:
         self.orders_today: int = int(raw.get("orders_today", 0))
         self.entries: dict = raw.get("entries", {})
         self.stopped: list = raw.get("stopped", [])
+        self.cooldowns: dict = raw.get("cooldowns", {})
 
     def roll_day(self, today: str) -> None:
         """Reset the daily budget and cooldown list on a new UTC day."""
@@ -183,6 +207,7 @@ class State:
             "orders_today": self.orders_today,
             "entries": self.entries,
             "stopped": self.stopped,
+            "cooldowns": self.cooldowns,
         }
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(blob, indent=1))
@@ -198,6 +223,36 @@ class Holding:
     symbol: str
     qty: float
     avg_cost: float
+
+
+def fetch_equity(venue: Venue) -> float | None:
+    """Account equity in USD, or None if the venue will not say."""
+    try:
+        doc = venue.call("GET", "/v1/account")
+    except VenueError:
+        return None
+    acct = doc.get("account", doc) if isinstance(doc, dict) else {}
+    for key in ("equity", "equity_usd", "balance", "cash", "cash_usd"):
+        try:
+            value = float(acct.get(key))
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value
+    return None
+
+
+def note_failure(state: State, symbol: str, now: float, exc: Exception) -> str:
+    """Persist a refusal and cool the symbol down.
+
+    The order counter has already advanced, so saving here also stops
+    the next tick reusing the same client_order_id; the cooldown stops
+    it re-placing the identical refused order every hour while other
+    pairs could be trading.
+    """
+    state.cooldowns[symbol] = {"until": now + FAIL_COOLDOWN_S, "err": str(exc)[:200]}
+    state.save()
+    return f"order refused for {symbol}, cooling down 6h: {exc}"
 
 
 def fetch_holdings(venue: Venue) -> dict[str, Holding]:
@@ -235,7 +290,7 @@ def exit_reason(holding: Holding, state: State, now: float) -> str | None:
     return None
 
 
-def next_entry(held: dict[str, Holding], state: State) -> Pair | None:
+def next_entry(held: dict[str, Holding], state: State, now: float) -> Pair | None:
     """Pick the pair furthest below its tranche target.
 
     Pairs stopped out earlier today sit out until tomorrow so a falling
@@ -246,6 +301,9 @@ def next_entry(held: dict[str, Holding], state: State) -> Pair | None:
     best_ratio = None
     for pair in PAIRS:
         if pair.venue_symbol in state.stopped:
+            continue
+        cooling = state.cooldowns.get(pair.venue_symbol, {})
+        if float(cooling.get("until", 0) or 0) > now:
             continue
         units = held.get(pair.venue_symbol, Holding(pair.venue_symbol, 0, 0)).qty
         target = tranche_qty(pair) * TRANCHES_PER_PAIR
@@ -307,20 +365,29 @@ def tick(venue: Venue, state: State) -> str:
         reason = exit_reason(holding, state, now)
         if reason is None:
             continue
-        place(venue, state, symbol, "sell", holding.qty)
+        try:
+            place(venue, state, symbol, "sell", holding.qty)
+        except VenueError as exc:
+            return note_failure(state, symbol, now, exc)
         state.entries.pop(symbol, None)
         if reason.startswith("stop"):
             state.stopped.append(symbol)
         state.save()
         return f"closed {symbol} ({reason})"
 
-    pair = next_entry(held, state)
+    pair = next_entry(held, state, now)
     if pair is None:
         state.save()
         return "all pairs at target or cooling down"
 
-    qty = tranche_qty(pair)
-    reply = place(venue, state, pair.venue_symbol, "buy", qty)
+    qty = capped_qty(pair, fetch_equity(venue))
+    if qty <= 0:
+        state.save()
+        return f"equity cap leaves no room for {pair.venue_symbol}"
+    try:
+        reply = place(venue, state, pair.venue_symbol, "buy", qty)
+    except VenueError as exc:
+        return note_failure(state, pair.venue_symbol, now, exc)
     if pair.venue_symbol not in state.entries:
         fill = (reply.get("order") or {}).get("avg_fill_price")
         state.entries[pair.venue_symbol] = {
@@ -360,6 +427,9 @@ def main() -> int:
     try:
         summary = tick(venue, state)
     except VenueError as exc:
+        # Persist whatever advanced (counter, day roll) so a failed
+        # tick never replays identically next hour.
+        state.save()
         print(f"tick failed: {exc}", flush=True)
         return 1
     print(f"tick done forex orders_today {state.orders_today} :: {summary}")
